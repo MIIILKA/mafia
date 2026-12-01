@@ -9,6 +9,8 @@ import GameEndSummary from "../components/GameEndSummary.jsx";
 import { playGunshot } from "../sounds.js";
 import "./Game.scss";
 
+const ABSTAIN_VOTE = "__abstain__";
+
 const PHASE_LABEL = {
     intro: "🎙 Вступне слово (Знайомство)",
     night: "🌙 Ніч",
@@ -65,14 +67,19 @@ export default function Game({
         setActionSuccessMsg("Вибір зафіксовано!");
     }
 
-    function handleVoteConfirm() {
-        if (!voteSelection) return;
-        onVote(voteSelection);
+    function handleVoteConfirm(targetOverride) {
+        const chosen = targetOverride || voteSelection;
+        if (!chosen) return;
+        onVote(chosen);
     }
 
     const currentSpeaker = realPlayers.find((p) => p.id === room?.currentSpeakerId);
     const isMyTurnToSpeak = room?.currentSpeakerId === you?.id;
     const canUseMafiaChat = isHost || you?.role === "mafia" || you?.role === "don";
+
+    const currentMafiaTarget = room?.mafiaTargetId
+        ? realPlayers.find((p) => p.id === room.mafiaTargetId)
+        : null;
 
     return (
         <div className="game">
@@ -110,9 +117,9 @@ export default function Game({
                         border: "1px solid rgba(99, 179, 237, 0.4)"
                     }}
                 >
-          <span>
-            🎙 <strong>Ваш час виступати!</strong> Говоріть у мікрофон та за потреби виставте кандидата.
-          </span>
+                    <span>
+                        🎙 <strong>Ваш час виступати!</strong> Говоріть у мікрофон та за потреби виставте кандидата.
+                    </span>
                     <button
                         type="button"
                         className="action-panel__confirm"
@@ -158,7 +165,6 @@ export default function Game({
                                 >
                                     🟡 Дон
                                 </button>
-
                                 <button
                                     type="button"
                                     style={{ background: "#38a169", padding: "6px 10px", fontSize: "0.85rem" }}
@@ -197,7 +203,11 @@ export default function Game({
                             </>
                         )}
 
-                        {(phase === "discussion" || phase === "speeches" || phase === "voting") && (
+                        {(phase === "discussion" ||
+                            phase === "speeches" ||
+                            phase === "voting" ||
+                            phase === "shootout_speeches" ||
+                            phase === "shootout_voting") && (
                             <>
                                 {room?.isPaused ? (
                                     <button
@@ -227,7 +237,7 @@ export default function Game({
                             </>
                         )}
 
-                        {phase === "speeches" && (
+                        {(phase === "speeches" || phase === "shootout_speeches") && (
                             <button
                                 type="button"
                                 className="action-panel__confirm"
@@ -259,7 +269,7 @@ export default function Game({
                             </>
                         )}
 
-                        {phase === "voting" && (
+                        {(phase === "voting" || phase === "shootout_voting") && (
                             <>
                                 <button
                                     type="button"
@@ -309,13 +319,14 @@ export default function Game({
                 <div className="game__main">
                     {isHost && <HostNotebook notebook={hostNotebook} />}
 
-                    {/* Виставлення кандидатури під час виступу */}
-                    {(isMyTurnToSpeak || isHost) && phase === "speeches" && (
+                    {/* Виставлення кандидатури під час виступу (повторний клік по своєму кандидату знімає його) */}
+                    {isMyTurnToSpeak && !isHost && phase === "speeches" && (
                         <div className="action-panel">
-                            <h3>☝️ Виставити гравця на голосування:</h3>
+                            <h3>☝️ Виставити гравця на голосування (повторний клік — зняти):</h3>
                             <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
                                 {alivePlayers.map((p) => {
-                                    const isNominated = (room?.nominatedIds || []).includes(p.id);
+                                    const isMyNomination = you?.myNomination === p.id;
+                                    const isNominatedByAnyone = (room?.nominatedIds || []).includes(p.id);
                                     return (
                                         <button
                                             key={p.id}
@@ -324,14 +335,22 @@ export default function Game({
                                             style={{
                                                 padding: "8px 14px",
                                                 borderRadius: "8px",
-                                                border: isNominated ? "1px solid #fc8181" : "1px solid rgba(255,255,255,0.15)",
-                                                background: isNominated ? "#9b2c2c" : "rgba(255,255,255,0.06)",
+                                                border: isMyNomination
+                                                    ? "1px solid #f6e05e"
+                                                    : isNominatedByAnyone
+                                                        ? "1px solid #fc8181"
+                                                        : "1px solid rgba(255,255,255,0.15)",
+                                                background: isMyNomination
+                                                    ? "#9b2c2c"
+                                                    : isNominatedByAnyone
+                                                        ? "rgba(155, 44, 44, 0.45)"
+                                                        : "rgba(255,255,255,0.06)",
                                                 color: "#fff",
                                                 fontWeight: 700,
                                                 cursor: "pointer"
                                             }}
                                         >
-                                            №{p.number} {p.name} {isNominated ? "✓" : ""}
+                                            №{p.number} {p.name} {isMyNomination ? "✕ Зняти" : isNominatedByAnyone ? "✓" : ""}
                                         </button>
                                     );
                                 })}
@@ -350,6 +369,13 @@ export default function Game({
                                 })
                                 .filter(Boolean)
                                 .join(", ")}
+                        </div>
+                    )}
+
+                    {/* Прогрес голосування для всіх */}
+                    {(phase === "voting" || phase === "shootout_voting") && room?.votingProgress && (
+                        <div className="game__info-box" style={{ borderColor: "#ecc94b" }}>
+                            🗳 <strong>Проголосували:</strong> {room.votingProgress.voted} з {room.votingProgress.total} (щойно всі проголосують — голосування завершиться автоматично)
                         </div>
                     )}
 
@@ -381,6 +407,7 @@ export default function Game({
                             onSelectDonCheck={setDonCheckSelection}
                             onConfirm={handleNightConfirm}
                             actionSuccessMsg={actionSuccessMsg}
+                            currentMafiaTarget={currentMafiaTarget}
                         />
                     )}
 
@@ -399,14 +426,17 @@ export default function Game({
                                     ? alivePlayers.filter((p) => (room?.shootoutIds || []).includes(p.id))
                                     : nominatedPlayers
                             }
+                            allPlayers={realPlayers}
                             youId={you.id}
+                            myVote={you.myVote}
+                            allowAbstain={phase === "voting"}
                             selection={voteSelection}
                             onSelect={setVoteSelection}
                             onConfirm={handleVoteConfirm}
                         />
                     )}
 
-                    {!isHost && phase === "voting" && !you?.alive && (
+                    {!isHost && (phase === "voting" || phase === "shootout_voting") && !you?.alive && (
                         <div className="game__info-box">Голосування триває. Ви спостерігаєте.</div>
                     )}
 
@@ -459,9 +489,18 @@ function NightStepPanel({
                             donCheckSelection,
                             onSelectDonCheck,
                             onConfirm,
-                            actionSuccessMsg
+                            actionSuccessMsg,
+                            currentMafiaTarget
                         }) {
     const isMafiaType = role === "mafia" || role === "don";
+
+    const isWaitingForOtherRole =
+        (nightStep === "mafia" && !isMafiaType) ||
+        (nightStep === "don" && role !== "don") ||
+        (nightStep === "doctor" && role !== "doctor") ||
+        (nightStep === "sheriff" && role !== "sheriff") ||
+        (nightStep === "beauty" && role !== "beauty") ||
+        (nightStep === "maniac" && role !== "maniac");
 
     return (
         <div className="action-panel">
@@ -485,15 +524,35 @@ function NightStepPanel({
             )}
 
             {nightStep === "mafia" && isMafiaType && (
-                <ActionPanel
-                    title="🔴 Оберіть жертву (Мафія):"
-                    players={players}
-                    youId={youId}
-                    selection={selection}
-                    onSelect={onSelect}
-                    onConfirm={() => onConfirm("kill")}
-                    confirmLabel="Вбити ціль"
-                />
+                <>
+                    {currentMafiaTarget && (
+                        <div
+                            style={{
+                                padding: "8px 12px",
+                                background: "rgba(229, 62, 62, 0.2)",
+                                border: "1px solid #e53e3e",
+                                color: "#feb2b2",
+                                borderRadius: "8px",
+                                marginBottom: "10px",
+                                fontSize: "13px"
+                            }}
+                        >
+                            🎯 Поточна ціль мафії:{" "}
+                            <strong>
+                                №{currentMafiaTarget.number} {currentMafiaTarget.name}
+                            </strong>
+                        </div>
+                    )}
+                    <ActionPanel
+                        title="🔴 Оберіть жертву (Мафія):"
+                        players={players}
+                        youId={youId}
+                        selection={selection}
+                        onSelect={onSelect}
+                        onConfirm={() => onConfirm("kill")}
+                        confirmLabel="Вбити ціль"
+                    />
+                </>
             )}
 
             {nightStep === "don" && role === "don" && (
@@ -532,6 +591,7 @@ function NightStepPanel({
                     confirmLabel="Перевірити"
                 />
             )}
+
             {nightStep === "beauty" && role === "beauty" && (
                 <ActionPanel
                     title="💋 Кого відволікти цієї ночі? (Дія гравця буде заблокована)"
@@ -556,13 +616,7 @@ function NightStepPanel({
                 />
             )}
 
-            {((nightStep === "mafia" && !isMafiaType) ||
-                (nightStep === "don" && role !== "don") ||
-                (nightStep === "doctor" && role !== "doctor") ||
-                (nightStep === "sheriff" && role !== "sheriff")) ||
-                (nightStep === "beauty" && role !== "beauty") ||
-                (nightStep === "maniac" && role !== "maniac")
-                && (
+            {isWaitingForOtherRole && (
                 <div className="game__info-box">🌙 Ніч. Закрийте очі, ведучий викликає іншу роль...</div>
             )}
         </div>
@@ -593,24 +647,65 @@ function ActionPanel({ title, players, youId, selection, onSelect, onConfirm, co
     );
 }
 
-function VotingPanel({ players, youId, selection, onSelect, onConfirm }) {
+function VotingPanel({ players, allPlayers, youId, myVote, allowAbstain, selection, onSelect, onConfirm }) {
     const list = players.filter((p) => p.id !== youId);
+    const votedTarget = myVote && myVote !== ABSTAIN_VOTE ? allPlayers.find((p) => p.id === myVote) : null;
+
     return (
         <div className="action-panel">
             <h3>🗳 Голосування (оберіть серед виставлених):</h3>
+
+            {myVote && (
+                <div
+                    style={{
+                        padding: "8px 12px",
+                        background: "#2f855a",
+                        color: "#fff",
+                        borderRadius: "8px",
+                        marginBottom: "10px",
+                        fontWeight: 700,
+                        fontSize: "13px"
+                    }}
+                >
+                    ✅ Ваш голос зараховано:{" "}
+                    {myVote === ABSTAIN_VOTE
+                        ? "🕊 Утриматися (залишити в місті)"
+                        : votedTarget
+                            ? `№${votedTarget.number} ${votedTarget.name}`
+                            : "Обрано"}
+                </div>
+            )}
+
             {list.length === 0 ? (
                 <p style={{ color: "#a0aec0", fontSize: "14px" }}>Немає доступних кандидатів для вашого голосу.</p>
             ) : (
                 <>
                     <PlayerList players={list} selectable selectedId={selection} onSelect={onSelect} />
-                    <button
-                        className="action-panel__confirm"
-                        disabled={!selection}
-                        onClick={onConfirm}
-                        style={{ marginTop: "10px" }}
-                    >
-                        Проголосувати
-                    </button>
+                    <div style={{ display: "flex", gap: "8px", marginTop: "10px", flexWrap: "wrap" }}>
+                        <button
+                            type="button"
+                            className="action-panel__confirm"
+                            disabled={!selection}
+                            onClick={() => onConfirm()}
+                            style={{ flex: 1 }}
+                        >
+                            🚪 Проголосувати за вигнання
+                        </button>
+
+                        {allowAbstain && (
+                            <button
+                                type="button"
+                                className="action-panel__confirm"
+                                onClick={() => onConfirm(ABSTAIN_VOTE)}
+                                style={{
+                                    flex: 1,
+                                    background: myVote === ABSTAIN_VOTE ? "#2b6cb0" : "#4a5568"
+                                }}
+                            >
+                                🕊 Утриматися
+                            </button>
+                        )}
+                    </div>
                 </>
             )}
         </div>

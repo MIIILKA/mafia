@@ -21,6 +21,8 @@ export const STATUS = {
   BANISHED: "banished"
 };
 
+export const ABSTAIN_VOTE = "__abstain__";
+
 const DISCUSSION_SECONDS = 60;
 const SPEECH_SECONDS = 30;
 const VOTING_SECONDS = 30;
@@ -45,8 +47,8 @@ export class GameManager {
       players: new Map(),
       tokenIndex: new Map(),
       disconnectTimers: new Map(),
-      roleConfig: null, // кастомний конструктор ролей від ведучого
-      stats: new Map(), // token -> { name, games, wins, mafiaWins, citizenWins, maniacWins }
+      roleConfig: null,
+      stats: new Map(),
       nightActions: {},
       nightStep: null,
       nightActiveIds: [],
@@ -56,9 +58,9 @@ export class GameManager {
       currentSpeakerId: null,
       nominatedIds: [],
       nominatedBy: {},
-      shootoutIds: [], // кандидати у перестрілці
+      shootoutIds: [],
       lastMorningReport: null,
-      winnerTeam: null, // "citizens" | "mafia" | "maniac"
+      winnerTeam: null,
       leaderId: null,
       votes: {},
       dayNumber: 0,
@@ -131,6 +133,25 @@ export class GameManager {
       room.players.set(newSocketId, player);
       room.tokenIndex.set(token, newSocketId);
       if (room.hostId === oldSocketId) room.hostId = newSocketId;
+
+      // Оновлюємо посилання у виставленнях та голосах при зміні сокета
+      if (room.nominatedBy[oldSocketId]) {
+        room.nominatedBy[newSocketId] = room.nominatedBy[oldSocketId];
+        delete room.nominatedBy[oldSocketId];
+      }
+      for (const [nominator, target] of Object.entries(room.nominatedBy)) {
+        if (target === oldSocketId) room.nominatedBy[nominator] = newSocketId;
+      }
+      room.nominatedIds = room.nominatedIds.map((id) => (id === oldSocketId ? newSocketId : id));
+      room.shootoutIds = room.shootoutIds.map((id) => (id === oldSocketId ? newSocketId : id));
+
+      if (room.votes[oldSocketId]) {
+        room.votes[newSocketId] = room.votes[oldSocketId];
+        delete room.votes[oldSocketId];
+      }
+      for (const [voter, target] of Object.entries(room.votes)) {
+        if (target === oldSocketId) room.votes[voter] = newSocketId;
+      }
     }
     player.disconnected = false;
 
@@ -164,6 +185,33 @@ export class GameManager {
     }
   }
 
+  cleanupPlayerFromVoting(room, removedSocketId) {
+    delete room.nominatedBy[removedSocketId];
+    for (const [nominator, target] of Object.entries(room.nominatedBy)) {
+      if (target === removedSocketId) delete room.nominatedBy[nominator];
+    }
+    room.nominatedIds = room.nominatedIds.filter((id) => id !== removedSocketId);
+    room.shootoutIds = room.shootoutIds.filter((id) => id !== removedSocketId);
+
+    delete room.votes[removedSocketId];
+    for (const [voter, target] of Object.entries(room.votes)) {
+      if (target === removedSocketId) delete room.votes[voter];
+    }
+  }
+
+  handleActiveSpeakerRemoved(room, removedSocketId) {
+    if (
+        (room.phase === PHASE.SPEECHES || room.phase === PHASE.SHOOTOUT_SPEECHES) &&
+        room.currentSpeakerId === removedSocketId
+    ) {
+      room.speakerQueue = room.speakerQueue.filter((id) => id !== removedSocketId);
+      room.speakerIndex -= 1;
+      this.advanceSpeech(room);
+      return true;
+    }
+    return false;
+  }
+
   finalizeRemoval(room, socketId) {
     const player = room.players.get(socketId);
     if (!player) return;
@@ -171,6 +219,7 @@ export class GameManager {
     room.players.delete(socketId);
     if (player.token) room.tokenIndex.delete(player.token);
     room.disconnectTimers.delete(socketId);
+    this.cleanupPlayerFromVoting(room, socketId);
 
     if (room.players.size === 0) {
       this.clearTimer(room);
@@ -190,6 +239,8 @@ export class GameManager {
 
     if (room.phase !== PHASE.LOBBY && room.phase !== PHASE.ENDED) {
       if (this.checkWinCondition(room)) return;
+      if (this.handleActiveSpeakerRemoved(room, socketId)) return;
+      if (this.checkAllVoted(room)) return;
     }
     this.broadcastState(room);
   }
@@ -210,7 +261,6 @@ export class GameManager {
     return [...room.players.values()].filter((p) => !p.isHost);
   }
 
-  // Налаштування конструктора ролей у лобі
   setRoleConfig(room, requesterId, config) {
     if (room.hostId !== requesterId) throw new Error("Лише ведучий може змінювати склад ролей");
     if (room.phase !== PHASE.LOBBY) throw new Error("Налаштування доступні лише в лобі");
@@ -424,17 +474,14 @@ export class GameManager {
 
   resolveNight(room) {
     const actions = room.nightActions;
-    const blockedId = actions.beautyTarget || null; // заблокований красунею
+    const blockedId = actions.beautyTarget || null;
     const healedId = actions.doctorHeal || null;
     const entry = this.currentNightEntry(room);
 
-    // Якщо лікар заблокований красунею — він не лікує
     const doctorPlayer = this.gamePlayers(room).find((p) => p.role === "doctor");
     const effectiveHealId = doctorPlayer && doctorPlayer.id === blockedId ? null : healedId;
 
-    // Постріл мафії (якщо дон і всі мафіозі не заблоковані)
     const mafiaTargetId = actions.mafiaTarget || null;
-    // Постріл маніяка (якщо маніяк не заблокований красунею)
     const maniacPlayer = this.gamePlayers(room).find((p) => p.role === "maniac");
     const maniacTargetId =
         maniacPlayer && maniacPlayer.id === blockedId ? null : actions.maniacTarget || null;
@@ -442,10 +489,10 @@ export class GameManager {
     const victimsToKill = new Set();
     for (const targetId of [mafiaTargetId, maniacTargetId]) {
       if (!targetId) continue;
-      if (targetId === effectiveHealId) continue; // врятований лікарем
+      if (targetId === effectiveHealId) continue;
       const target = room.players.get(targetId);
       if (!target || !this.isPlayerAlive(target)) continue;
-      if (target.role === "immortal") continue; // Безсмертний не вмирає вночі
+      if (target.role === "immortal") continue;
       victimsToKill.add(target);
     }
 
@@ -462,7 +509,6 @@ export class GameManager {
       entry.killedNames = killedList.map((v) => v.name);
     }
 
-    // Перевірка Шерифа (якщо не заблокований)
     const sheriffPlayer = this.gamePlayers(room).find((p) => p.role === "sheriff");
     if (actions.sheriffCheck && (!sheriffPlayer || sheriffPlayer.id !== blockedId)) {
       const target = room.players.get(actions.sheriffCheck.targetId);
@@ -474,7 +520,6 @@ export class GameManager {
       }
     }
 
-    // Перевірка Дона (якщо не заблокований)
     const donPlayer = this.gamePlayers(room).find((p) => p.role === "don");
     if (actions.donCheck && (!donPlayer || donPlayer.id !== blockedId)) {
       const target = room.players.get(actions.donCheck.targetId);
@@ -548,6 +593,17 @@ export class GameManager {
     this.broadcastState(room);
   }
 
+  rebuildNominatedIds(room) {
+    const uniqueNominated = [];
+    for (const id of Object.values(room.nominatedBy)) {
+      if (id && !uniqueNominated.includes(id)) {
+        const p = room.players.get(id);
+        if (p && this.isPlayerAlive(p)) uniqueNominated.push(id);
+      }
+    }
+    room.nominatedIds = uniqueNominated;
+  }
+
   nominatePlayer(room, socketId, targetId) {
     if (room.phase !== PHASE.SPEECHES) throw new Error("Виставляти можна лише під час виступів");
     if (room.currentSpeakerId !== socketId && room.hostId !== socketId) {
@@ -560,22 +616,24 @@ export class GameManager {
     }
 
     const prevTargetId = room.nominatedBy[socketId];
-    room.nominatedBy[socketId] = targetId;
 
-    const uniqueNominated = [];
-    for (const id of Object.values(room.nominatedBy)) {
-      if (id && !uniqueNominated.includes(id)) {
-        const p = room.players.get(id);
-        if (p && this.isPlayerAlive(p)) uniqueNominated.push(id);
-      }
-    }
-    room.nominatedIds = uniqueNominated;
-
-    if (prevTargetId !== targetId) {
+    // Повторний клік по тому самому гравцю знімає виставлення
+    if (prevTargetId === targetId) {
+      delete room.nominatedBy[socketId];
+      this.rebuildNominatedIds(room);
       room.log.push(
-          `☝️ №${speaker?.number} ${speaker?.name} виставляє на голосування гравця №${target.number} ${target.name}.`
+          `↩️ №${speaker?.number} ${speaker?.name} знімає з голосування гравця №${target.number} ${target.name}.`
       );
+      this.broadcastState(room);
+      return;
     }
+
+    room.nominatedBy[socketId] = targetId;
+    this.rebuildNominatedIds(room);
+
+    room.log.push(
+        `☝️ №${speaker?.number} ${speaker?.name} виставляє на голосування гравця №${target.number} ${target.name}.`
+    );
     this.broadcastState(room);
   }
 
@@ -598,13 +656,6 @@ export class GameManager {
   }
 
   enterVoting(room) {
-    if (room.dayNumber === 1) {
-      room.log.push("День 1: Голосування пропущено (перший день без вибування).");
-      room.dayNumber += 1;
-      this.enterNight(room);
-      return;
-    }
-
     room.nominatedIds = room.nominatedIds.filter((id) => {
       const p = room.players.get(id);
       return p && this.isPlayerAlive(p);
@@ -626,7 +677,6 @@ export class GameManager {
     this.broadcastState(room);
   }
 
-  // Фаза 1 перестрілки: виправдальні промови рівних кандидатів
   enterShootoutSpeeches(room, tiedIds) {
     room.phase = PHASE.SHOOTOUT_SPEECHES;
     room.shootoutIds = tiedIds;
@@ -650,7 +700,6 @@ export class GameManager {
     this.broadcastState(room);
   }
 
-  // Фаза 2 перестрілки: повторне голосування лише між кандидатами перестрілки
   enterShootoutVoting(room) {
     room.phase = PHASE.SHOOTOUT_VOTING;
     room.currentSpeakerId = null;
@@ -667,9 +716,38 @@ export class GameManager {
     this.enterNight(room);
   }
 
+  checkAllVoted(room) {
+    if (room.phase !== PHASE.VOTING && room.phase !== PHASE.SHOOTOUT_VOTING) return false;
+
+    const eligibleVoters = this.gamePlayers(room).filter((p) => {
+      if (!this.isPlayerAlive(p)) return false;
+      // Під час перестрілки не враховуємо гравця, якщо він може голосувати лише за себе (1 на 1 — голосують інші)
+      if (room.phase === PHASE.SHOOTOUT_VOTING) {
+        const availableTargets = room.shootoutIds.filter((id) => id !== p.id);
+        return availableTargets.length > 0;
+      }
+      return true;
+    });
+
+    if (eligibleVoters.length === 0) return false;
+
+    const votedCount = eligibleVoters.filter((p) => Boolean(room.votes[p.id])).length;
+    if (votedCount >= eligibleVoters.length) {
+      this.resolveVoting(room, room.phase === PHASE.SHOOTOUT_VOTING);
+      return true;
+    }
+    return false;
+  }
+
   resolveVoting(room, isAfterShootout = false) {
     const tally = {};
+    let abstainCount = 0;
+
     for (const targetId of Object.values(room.votes)) {
+      if (targetId === ABSTAIN_VOTE) {
+        abstainCount += 1;
+        continue;
+      }
       tally[targetId] = (tally[targetId] || 0) + 1;
     }
 
@@ -686,7 +764,17 @@ export class GameManager {
 
     const entry = this.currentNightEntry(room);
 
-    // Якщо нічия між 2+ кандидатами і це ще НЕ перестрілка -> вмикаємо ПЕРЕСТРІЛКУ!
+    // Якщо більшість або рівна кількість утрималися — нікого не виганяємо
+    if (abstainCount > 0 && abstainCount >= maxVotes) {
+      room.log.push(`🕊 Більшість містян вирішила нікого не виганяти (утримались: ${abstainCount}).`);
+      if (entry) entry.votedOutName = null;
+      this.broadcastHostNotebook(room);
+      room.dayNumber += 1;
+      this.enterNight(room);
+      return;
+    }
+
+    // Нічия між 2+ кандидатами -> вмикаємо Перестрілку
     if (candidates.length > 1 && maxVotes > 0 && !isAfterShootout) {
       this.enterShootoutSpeeches(room, candidates);
       return;
@@ -696,11 +784,13 @@ export class GameManager {
       const player = room.players.get(candidates[0]);
       if (player) {
         player.status = STATUS.BANISHED;
-        room.log.push(`За результатами голосування вигнано гравця №${player.number} ${player.name}.`);
+        room.log.push(
+            `🚪 За результатами голосування вигнано гравця №${player.number} ${player.name} (голосів: ${maxVotes}).`
+        );
         if (entry) entry.votedOutName = player.name;
       }
     } else {
-      room.log.push("Голоси знову розділились порівну або ніхто не голосував — ніхто не вигнаний.");
+      room.log.push("Голоси розділились порівну або ніхто не голосував — ніхто не вигнаний.");
       if (entry) entry.votedOutName = null;
     }
 
@@ -741,7 +831,6 @@ export class GameManager {
     const aliveManiac = alive.filter((p) => p.role === "maniac").length;
     const aliveCitizens = alive.length - aliveMafia - aliveManiac;
 
-    // Перемога Маніяка (залишився 1 на 1 або один)
     if (aliveManiac > 0 && alive.length <= 2 && aliveMafia === 0) {
       room.phase = PHASE.ENDED;
       room.winnerTeam = "maniac";
@@ -752,7 +841,6 @@ export class GameManager {
       return true;
     }
 
-    // Перемога Мирних (ні мафії, ні маніяка)
     if (aliveMafia === 0 && aliveManiac === 0) {
       room.phase = PHASE.ENDED;
       room.winnerTeam = "citizens";
@@ -763,7 +851,6 @@ export class GameManager {
       return true;
     }
 
-    // Перемога Мафії (мафії >= всіх інших разом узятих, і маніяк мертвий)
     if (aliveMafia >= aliveCitizens + aliveManiac && aliveManiac === 0) {
       room.phase = PHASE.ENDED;
       room.winnerTeam = "mafia";
@@ -844,6 +931,7 @@ export class GameManager {
     if (payload.type === "kill") {
       if (!this.isMafiaTeam(player)) return;
       room.nightActions.mafiaTarget = payload.targetId;
+      this.broadcastState(room);
     } else if (payload.type === "maniac-kill") {
       if (player.role !== "maniac") return;
       room.nightActions.maniacTarget = payload.targetId;
@@ -871,13 +959,21 @@ export class GameManager {
     if (!player || !this.isPlayerAlive(player)) return;
 
     if (room.phase === PHASE.VOTING) {
-      if (!room.nominatedIds.includes(targetId)) return;
+      if (targetId !== ABSTAIN_VOTE) {
+        if (targetId === socketId) return; // за себе не голосуємо
+        if (!room.nominatedIds.includes(targetId)) return;
+      }
       room.votes[socketId] = targetId;
-      this.broadcastState(room);
+      if (!this.checkAllVoted(room)) {
+        this.broadcastState(room);
+      }
     } else if (room.phase === PHASE.SHOOTOUT_VOTING) {
+      if (targetId === socketId) return;
       if (!room.shootoutIds.includes(targetId)) return;
       room.votes[socketId] = targetId;
-      this.broadcastState(room);
+      if (!this.checkAllVoted(room)) {
+        this.broadcastState(room);
+      }
     }
   }
 
@@ -933,11 +1029,17 @@ export class GameManager {
     if (!target || target.isHost) throw new Error("Гравця не знайдено");
 
     target.status = status;
+    if (status !== STATUS.ALIVE) {
+      this.cleanupPlayerFromVoting(room, targetId);
+    }
+
     const label = status === STATUS.KILLED ? "вбитим" : status === STATUS.BANISHED ? "вигнаним" : "живим";
     room.log.push(`Ведучий позначив гравця ${target.name} як ${label}.`);
 
     if (room.phase !== PHASE.LOBBY && room.phase !== PHASE.ENDED) {
       if (this.checkWinCondition(room)) return;
+      if (status !== STATUS.ALIVE && this.handleActiveSpeakerRemoved(room, targetId)) return;
+      if (status !== STATUS.ALIVE && this.checkAllVoted(room)) return;
     }
     this.broadcastState(room);
   }
@@ -949,11 +1051,15 @@ export class GameManager {
 
     room.players.delete(targetId);
     if (target.token) room.tokenIndex.delete(target.token);
+    this.cleanupPlayerFromVoting(room, targetId);
+
     room.log.push(`Ведучий вилучив гравця ${target.name} з кімнати.`);
     this.io.to(targetId).emit("kicked-from-room");
 
     if (room.phase !== PHASE.LOBBY && room.phase !== PHASE.ENDED) {
       if (this.checkWinCondition(room)) return;
+      if (this.handleActiveSpeakerRemoved(room, targetId)) return;
+      if (this.checkAllVoted(room)) return;
     }
     this.broadcastState(room);
   }
@@ -1051,6 +1157,9 @@ export class GameManager {
         .filter((s) => s.games > 0)
         .sort((a, b) => b.wins - a.wins || a.games - b.games);
 
+    const aliveVoters = this.gamePlayers(room).filter((p) => this.isPlayerAlive(p));
+    const votedCount = aliveVoters.filter((p) => Boolean(room.votes[p.id])).length;
+
     return {
       code: room.code,
       phase: room.phase,
@@ -1059,6 +1168,14 @@ export class GameManager {
       currentSpeakerId: room.currentSpeakerId,
       nominatedIds: room.nominatedIds,
       shootoutIds: room.shootoutIds,
+      votingProgress:
+          room.phase === PHASE.VOTING || room.phase === PHASE.SHOOTOUT_VOTING
+              ? { voted: votedCount, total: aliveVoters.length }
+              : null,
+      mafiaTargetId:
+          viewer && (viewer.isHost || this.isMafiaTeam(viewer))
+              ? room.nightActions?.mafiaTarget || null
+              : null,
       lastMorningReport: room.lastMorningReport,
       winnerTeam: room.winnerTeam,
       roleConfig: room.roleConfig || getDefaultDeckConfig(participantCount),
@@ -1073,7 +1190,9 @@ export class GameManager {
             alive: viewer.status === STATUS.ALIVE,
             status: viewer.status,
             isHost: viewer.isHost,
-            isMafiaLeader: viewer.isMafiaLeader
+            isMafiaLeader: viewer.isMafiaLeader,
+            myVote: room.votes[viewer.id] || null,
+            myNomination: room.nominatedBy[viewer.id] || null
           }
           : null,
       log: room.log.slice(-30),
